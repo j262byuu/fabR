@@ -1,3 +1,17 @@
+# Internal: apply a vectorized lubridate parser to `x` in blocks of 99.
+#
+# lubridate:::.get_train_set() feeds the entire input to the format guesser only
+# when length(x) < 100; at or above that it trains on a prime-index subset, so a
+# long, mostly non-date vector can fail to parse values that would parse on
+# their own. Blocks of 99 keep lubridate training on the whole block -- its
+# behaviour below length 100, which is what value-by-value parsing effectively
+# gets -- and 99 is the largest size with that property, so it also minimises
+# the number of parser calls.
+.parse_in_blocks <- function(x, .f){
+  if(length(x) < 100) return(.f(x))
+  unname(do.call(c, lapply(split(x, ceiling(seq_along(x) / 99L)), .f)))
+}
+
 #' @title
 #' Evaluate and gives the best match to any date format using lubridate library
 #'
@@ -109,17 +123,18 @@ guess_date_format <- function(tbl, col = NULL){
       column %>%
       sample_n(min(nrow(column), 100)) %>%
       distinct() %>%
-      rowwise() %>%
+      # the sample above is exactly min(n_distinct, 100) values, so this blocks
+      # (into 99 + 1) for every column with 100 or more distinct values -- which
+      # is precisely where lubridate switches to prime-index training.
       mutate(
-        ymd = ymd(.data$var, quiet = TRUE),
-        ydm = ydm(.data$var, quiet = TRUE),
-        dmy = dmy(.data$var, quiet = TRUE),
-        myd = myd(.data$var, quiet = TRUE),
-        mdy = mdy(.data$var, quiet = TRUE),
-        dym = dym(.data$var, quiet = TRUE),
-        my  =  my(.data$var, quiet = TRUE),
-        ym  =  ym(.data$var, quiet = TRUE)) %>%
-      ungroup %>%
+        ymd = .parse_in_blocks(.data$var, function(.v) ymd(.v, quiet = TRUE)),
+        ydm = .parse_in_blocks(.data$var, function(.v) ydm(.v, quiet = TRUE)),
+        dmy = .parse_in_blocks(.data$var, function(.v) dmy(.v, quiet = TRUE)),
+        myd = .parse_in_blocks(.data$var, function(.v) myd(.v, quiet = TRUE)),
+        mdy = .parse_in_blocks(.data$var, function(.v) mdy(.v, quiet = TRUE)),
+        dym = .parse_in_blocks(.data$var, function(.v) dym(.v, quiet = TRUE)),
+        my  = .parse_in_blocks(.data$var, function(.v)  my(.v, quiet = TRUE)),
+        ym  = .parse_in_blocks(.data$var, function(.v)  ym(.v, quiet = TRUE))) %>%
       reframe(across(-c("var"), ~ sum(!is.na(.)))) %>%
       pivot_longer(
         cols = everything(),
@@ -279,27 +294,21 @@ which_any_date <- function(
 
   if(length(x) == 0) return("ymd")
 
-  for(i in seq_len(length(x))){
-    # stop()}
-
-    if(is.na(x[i])){ test[i] <- "ymd" }
-    else{
-
-      test[i] <-
-        c(
-          if("ymd" %in% format & !is.na(ymd(x[i], quiet = TRUE))) "ymd",
-          if("ydm" %in% format & !is.na(ydm(x[i], quiet = TRUE))) "ydm",
-          if("dmy" %in% format & !is.na(dmy(x[i], quiet = TRUE))) "dmy",
-          if("myd" %in% format & !is.na(myd(x[i], quiet = TRUE))) "myd",
-          if("mdy" %in% format & !is.na(mdy(x[i], quiet = TRUE))) "mdy",
-          if("dym" %in% format & !is.na(dym(x[i], quiet = TRUE))) "dym",
-
-          if("my" %in% format & !is.na(my(x[i], quiet = TRUE))) "my",
-          if("ym" %in% format & !is.na(ym(x[i], quiet = TRUE))) "ym",
-
-          if("as_date" %in% format & !is.na(suppressWarnings(as_date(x[i]))))
-            "as_date") %>%
-        toString }}
+  # Call each candidate parser once per block over the whole vector and read the
+  # per-value matches off the resulting logical matrix, instead of calling all
+  # nine parsers on every value.
+  .ord <- c("ymd","ydm","dmy","myd","mdy","dym","my","ym","as_date")
+  .hit <- vapply(.ord, function(.f){
+    if(!.f %in% format) return(rep(FALSE, length(x)))
+    if(.f == "as_date")
+      !is.na(.parse_in_blocks(x, function(.v) suppressWarnings(as_date(.v))))
+    else
+      !is.na(.parse_in_blocks(x, function(.v) do.call(.f, list(.v, quiet = TRUE))))
+  }, logical(length(x)))
+  .hit <- matrix(.hit, nrow = length(x), ncol = length(.ord),
+                 dimnames = list(NULL, .ord))
+  test <- apply(.hit, 1, function(.r) toString(.ord[.r]))
+  test[is.na(x)] <- "ymd"
 
   test <-
     test %>%
@@ -396,32 +405,30 @@ as_any_date <- function(
 
   wrn3 <- wrn4 <- 0
 
-  for(i in seq_len(length(date_test))){
-  # stop()}
-
-    if(!is.na(date_test[i]) & length(x) == 0){date_test <- as.character(x)}
-    else if(
-      is.na(date_test[i]) & is.na(x[i])){date_test[i] <- NA_Date_}
-    else if(
-      is.na(date_test[i]) & !is.na(x[i])){date_test[i] <- NA_Date_;wrn3 <- i}
-    else if(
-      str_detect(date_test[i], ",")){date_test[i] <- NA_Date_;wrn4 <- i}
-  }
+  # vectorized equivalent of the former per-value for() loop.
+  # (the `length(x) == 0` branch is unreachable: handled by the early return)
+  .na_dt <- is.na(date_test)
+  .amb   <- !.na_dt & str_detect(date_test, ",")
+  .w3    <- which(.na_dt & !is.na(x))
+  .w4    <- which(.amb)
+  if(length(.w3)) wrn3 <- .w3[length(.w3)]
+  if(length(.w4)) wrn4 <- .w4[length(.w4)]
+  date_test[.na_dt | .amb] <- NA_Date_
 
   if(date_guess$`Date match` == "Exact match"){
     date_test <- as.character(do.call(date_test[1], list(x)))
   }else{
 
-    date_test <-
-      tibble(x,date_test) %>%
-      rowwise() %>%
-      mutate(
-        x = ifelse(is.na(.data$`date_test`),
-                   NA_character_,
-                   as.character(eval(parse(text =
-                   paste0("lubridate::",.data$`date_test`,"('",.data$`x`,"')")
-        ))))) %>%
-      pull(.data$`x`)
+    # one parser call per distinct detected format, over its own subset.
+    # (also removes the eval(parse()) interpolation of the values, which builds
+    #  invalid R code for any value containing an apostrophe)
+    .out <- rep(NA_character_, length(x))
+    for(.f in unique(date_test[!is.na(date_test)])){
+      .k <- !is.na(date_test) & date_test == .f
+      .out[.k] <- as.character(
+        .parse_in_blocks(x[.k], function(.v) do.call(.f, list(.v))))
+    }
+    date_test <- .out
   }
 
 
